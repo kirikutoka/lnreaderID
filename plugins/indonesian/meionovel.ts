@@ -72,7 +72,7 @@ class MeioNovel implements Plugin.PagePlugin {
   id = 'meionovel';
   name = 'MeioNovel';
   site = 'https://meionovels.com';
-  version = '3.0.0';
+  version = '3.0.2';
   icon = 'src/id/meionovel/icon.png';
 
   private cachedPage?: PageContext;
@@ -91,15 +91,16 @@ class MeioNovel implements Plugin.PagePlugin {
     return `${this.site}/${this.normalizePath(path)}`;
   }
 
-  private httpError(status: number): Error {
+  private httpError(status: number, detail?: string): Error {
     const message =
-      status === 403 || status === 503
+      detail ||
+      (status === 403 || status === 503
         ? 'Buka MeioNovel di WebView untuk memeriksa akses situs.'
         : status === 419
           ? 'Sesi MeioNovel kedaluwarsa. Muat ulang atau buka situs di WebView.'
           : status === 429
             ? 'Terlalu banyak permintaan ke MeioNovel. Coba lagi nanti.'
-            : 'Permintaan ke MeioNovel gagal.';
+            : 'Permintaan ke MeioNovel gagal.');
     return Object.assign(new Error(`${message} (HTTP ${status})`), { status });
   }
 
@@ -158,6 +159,9 @@ class MeioNovel implements Plugin.PagePlugin {
         'Accept': 'application/json',
         'X-CSRF-TOKEN': page.csrf,
         'X-Requested-With': 'XMLHttpRequest',
+        // Native fetch does not add the metadata required by the site's API.
+        // Both the page and API endpoint have been validated against this.site.
+        'Sec-Fetch-Site': 'same-origin',
         'Referer': pageUrl,
         ...(page.cookie ? { Cookie: page.cookie } : {}),
       },
@@ -166,7 +170,15 @@ class MeioNovel implements Plugin.PagePlugin {
     if (response.status === 419 && !refresh) {
       return this.pageRequest(pageUrl, request, true);
     }
-    if (!response.ok) throw this.httpError(response.status);
+    if (!response.ok) {
+      const error: { pesan?: unknown } | null = await response
+        .json()
+        .catch(() => null);
+      throw this.httpError(
+        response.status,
+        typeof error?.pesan === 'string' ? error.pesan.trim() : undefined,
+      );
+    }
     return { page, data: (await response.json()) as T };
   }
 

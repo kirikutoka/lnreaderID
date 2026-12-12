@@ -126,7 +126,10 @@ function configExpression(config) {
   return `JSON.parse('${literal}')`;
 }
 
-function novelPage(session = 'one') {
+function novelPage(
+  session = 'one',
+  { endpoint = `${baseUrl}/baca/daftar` } = {},
+) {
   return pageResponse(
     `<main><div><div>Berjalan</div><h1>Contoh Novel</h1>
       <meta property="og:image" content="${baseUrl}/cover.jpg">
@@ -135,7 +138,7 @@ function novelPage(session = 'one') {
       <div><p>Sinopsis contoh untuk pengujian.</p></div>
       </div>
       <div x-data="chapterList(${configExpression({
-        url: `${baseUrl}/baca/daftar`,
+        url: endpoint,
         novel: 67,
         token: `list-${session}`,
       })})" x-ref="slot">
@@ -148,14 +151,17 @@ function novelPage(session = 'one') {
   );
 }
 
-function readerPage(session = 'one', { locked = false } = {}) {
+function readerPage(
+  session = 'one',
+  { locked = false, endpoint = `${baseUrl}/baca/isi` } = {},
+) {
   const token = locked ? 'null' : `'content-${session}'`;
   return pageResponse(
     `<main x-data="reader({
       settings: (() => { throw new Error('Do not execute page expressions'); })(),
       chapterId: 31232,
       novelId: 67,
-      contentUrl: 'https:\\/\\/meionovels.com\\/baca\\/isi',
+      contentUrl: '${endpoint.replace(/\//g, '\\/')}',
       contentToken: ${token}
     })">
       <h1>Volume 1 Chapter 0 — Prolog</h1>
@@ -209,6 +215,7 @@ function assertSessionRequest(init, session) {
   const headers = new Headers(init.headers);
   assert.equal(headers.get('x-csrf-token'), `csrf-${session}`);
   assert.equal(headers.get('x-requested-with'), 'XMLHttpRequest');
+  assert.equal(headers.get('sec-fetch-site'), 'same-origin');
   assert.match(headers.get('content-type'), /application\/json/);
   const cookie = headers.get('cookie');
   assert.ok(cookie?.includes(`meionovel_session=session-${session}`));
@@ -327,6 +334,70 @@ test('reader decodes unordered XOR parts and UTF-8 without evaluating x-data', a
   assert.doesNotMatch(content, /Memuat isi|Chapter terkunci/);
 });
 
+test('TOC and reader satisfy the API same-origin request requirement', async t => {
+  for (const [name, pagePath, endpoint, makePage, parse] of [
+    ['TOC', novelPath, '/baca/daftar', novelPage, 'parseNovel'],
+    ['reader', chapterPath, '/baca/isi', readerPage, 'parseChapter'],
+  ]) {
+    await t.test(name, async () => {
+      const { plugin, requests } = createPlugin((url, init) => {
+        if (url.pathname === pagePath) return makePage();
+        if (url.pathname === endpoint) {
+          if (
+            new Headers(init.headers).get('sec-fetch-site') !== 'same-origin'
+          ) {
+            return jsonResponse(
+              { pesan: 'Peramban diperlukan', kode: 'peramban' },
+              403,
+            );
+          }
+          assertSessionRequest(init, 'one');
+          return jsonResponse(
+            name === 'TOC' ? { html: tocPage() } : encodedContent(),
+          );
+        }
+      });
+
+      const result = await plugin[parse](pagePath);
+      if (name === 'TOC') assert.equal(result.chapters.length, 2);
+      else assert.equal(result, contentParts.join(''));
+      assert.equal(requests.length, 2);
+    });
+  }
+});
+
+test('external API endpoints are rejected before sending session headers', async t => {
+  for (const [name, pagePath, endpoint, makePage, parse] of [
+    [
+      'TOC',
+      novelPath,
+      'https://example.com/baca/daftar',
+      novelPage,
+      'parseNovel',
+    ],
+    [
+      'reader',
+      chapterPath,
+      'https://example.com/baca/isi',
+      readerPage,
+      'parseChapter',
+    ],
+  ]) {
+    await t.test(name, async () => {
+      const { plugin, requests } = createPlugin(url => {
+        if (url.pathname === pagePath) return makePage('one', { endpoint });
+        assert.fail(`Session must not be sent to ${url}`);
+      });
+
+      await assert.rejects(
+        plugin[parse](pagePath),
+        /alamat pemuatan bab tidak valid/i,
+      );
+      assert.equal(requests.length, 1);
+    });
+  }
+});
+
 test('HTTP 419 reloads the reader and retries with the new token and session', async () => {
   let pageCount = 0;
   let postCount = 0;
@@ -369,6 +440,64 @@ test('a repeatedly expired TOC fails after one refresh instead of looping', asyn
   await assert.rejects(plugin.parseNovel(novelPath), /419/);
   assert.equal(pageCount, 2);
   assert.equal(postCount, 2);
+});
+
+test('browser-only API errors preserve the site message and status without retrying', async t => {
+  const message =
+    'Isi chapter hanya bisa dibaca langsung di situs MeioNovel lewat peramban (Chrome, Safari, Firefox), bukan lewat aplikasi pihak ketiga. Bila kamu sudah memakai peramban, muat ulang halaman ini.';
+  for (const [name, pagePath, endpoint, makePage, parse] of [
+    ['TOC', novelPath, '/baca/daftar', novelPage, 'parseNovel'],
+    ['reader', chapterPath, '/baca/isi', readerPage, 'parseChapter'],
+  ]) {
+    await t.test(name, async () => {
+      const { plugin, requests } = createPlugin(url => {
+        if (url.pathname === pagePath) return makePage();
+        if (url.pathname === endpoint) {
+          return jsonResponse({ pesan: message, kode: 'peramban' }, 403);
+        }
+      });
+
+      await assert.rejects(plugin[parse](pagePath), error => {
+        assert.equal(error.status, 403);
+        assert.ok(error.message.includes(message));
+        assert.match(error.message, /HTTP 403/);
+        return true;
+      });
+      assert.deepEqual(
+        requests.map(({ url }) => url.pathname),
+        [pagePath, endpoint],
+      );
+    });
+  }
+});
+
+test('non-JSON API errors retain the generic HTTP fallback', async t => {
+  for (const [name, pagePath, endpoint, makePage, parse] of [
+    ['TOC', novelPath, '/baca/daftar', novelPage, 'parseNovel'],
+    ['reader', chapterPath, '/baca/isi', readerPage, 'parseChapter'],
+  ]) {
+    await t.test(name, async () => {
+      const { plugin, requests } = createPlugin(url => {
+        if (url.pathname === pagePath) return makePage();
+        if (url.pathname === endpoint) {
+          return new Response('<html><body>Forbidden</body></html>', {
+            status: 403,
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+      });
+
+      await assert.rejects(plugin[parse](pagePath), {
+        status: 403,
+        message:
+          'Buka MeioNovel di WebView untuk memeriksa akses situs. (HTTP 403)',
+      });
+      assert.deepEqual(
+        requests.map(({ url }) => url.pathname),
+        [pagePath, endpoint],
+      );
+    });
+  }
 });
 
 test('locked chapters do not request content or return a paywall as chapter text', async () => {
