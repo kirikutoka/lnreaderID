@@ -34,7 +34,7 @@ class NovelRingan implements Plugin.PluginBase {
   name = 'NovelRingan';
   icon = 'src/id/novelringan/icon.png';
   site = 'https://novelringan.com/';
-  version = '1.1.0';
+  version = '1.1.1';
   coverUriPrefix = 'https://i0.wp.com/novelringan.com/wp-content/uploads/';
 
   parseNovels(loadedCheerio: CheerioAPI) {
@@ -62,21 +62,45 @@ class NovelRingan implements Plugin.PluginBase {
 
   async popularNovels(
     page: number,
-    { filters }: Plugin.PopularNovelsOptions<typeof this.filters>,
+    {
+      filters,
+      showLatestNovels,
+    }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
-    let link = `${this.site}advanced-search/page/${page}/?title`;
-    link += `&status=${filters.status.value}`;
-    link += `&order=${filters.sort.value}`;
+    const sort = showLatestNovels
+      ? 'update'
+      : filters?.sort?.value ?? this.filters.sort.value;
+    const status = filters?.status?.value ?? this.filters.status.value;
+    const types = filters?.type?.value ?? this.filters.type.value;
+    const genres = filters?.genre?.value ?? this.filters.genre.value;
+    const params = [`order=${encodeURIComponent(sort)}`];
+    if (status) params.push(`status=${encodeURIComponent(status)}`);
+    types.forEach(value => params.push(`type[]=${encodeURIComponent(value)}`));
+    genres.forEach(value =>
+      params.push(`genre[]=${encodeURIComponent(value)}`),
+    );
 
-    if (filters.type.value.length)
-      link += filters.type.value.map((i: string) => `&type[]=${i}`).join('');
-    if (filters.genre.value.length)
-      link += filters.genre.value.map((i: string) => `&genre[]=${i}`).join('');
+    const pagePath = page > 1 ? `page/${page}/` : '';
+    const link = `${this.site}advanced-search/${pagePath}?${params.join('&')}`;
 
     const result = await fetchApi(link);
+    if (!result.ok) {
+      throw Object.assign(
+        new Error(
+          `NovelRingan: gagal memuat daftar novel (HTTP ${result.status}). Coba lagi.`,
+        ),
+        { status: result.status },
+      );
+    }
     const body = await result.text();
-
     const loadedCheerio = parseHTML(body);
+    // An error/challenge page is not the end of the catalog. Returning [] here
+    // would make LNReader stop requesting subsequent pages without a retry.
+    if (!loadedCheerio('main.content .listupd').length) {
+      throw new Error(
+        'NovelRingan: daftar novel tidak ditemukan. Coba lagi atau buka situs di WebView.',
+      );
+    }
     return this.parseNovels(loadedCheerio);
   }
 
